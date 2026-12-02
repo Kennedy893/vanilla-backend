@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from app.api.endpoints import archive, auth, farm, location, lot, organization, transfer
+from app.api.endpoints import archive, auth, farm, location, lot, organization, quality_check, transfer
 
 api_router = APIRouter()
 
@@ -10,3 +10,4 @@ api_router.include_router(location.router)
 api_router.include_router(organization.router)
 api_router.include_router(transfer.router)
 api_router.include_router(archive.router)
+api_router.include_router(quality_check.router)
