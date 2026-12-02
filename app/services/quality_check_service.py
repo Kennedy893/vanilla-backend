@@ -1,4 +1,4 @@
-from datetime import datetime, time
+from datetime import datetime, time, timezone
 from typing_extensions import Literal
 
 from sqlalchemy import func, select
@@ -39,6 +39,8 @@ REFUSAL_MESSAGES = {
     LotStatus.PROCESSING: "Un lot en transformation ne peut pas être contrôlé.",
     LotStatus.EXPORTED: "Un lot exporté ne peut pas être contrôlé.",
 }
+
+VALIDATE_QUALITY_ROLES = {MemberRole.MANAGER, MemberRole.OWNER}
 
 # La table users est jointe deux fois : le contrôleur et le validateur (peut être vide)
 _checker = aliased(User)
@@ -220,6 +222,73 @@ def create_quality_check(
             comments=data.comments,
         )
         db.add(check)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    db.refresh(check)
+    return check
+
+def validate_quality_check(
+    db: Session,
+    check_id: int,
+    user: User,
+    organization: Organization,
+    role: MemberRole,
+) -> QualityCheck:
+    """Validate a pending quality check. Only now does it have an effect on the lot:
+    a FAILED result blocks the lot (AVAILABLE -> BLOCKED).
+
+    A PASSED or CONDITIONAL result changes nothing on the lot, and a PASSED result never
+    unblocks it automatically: unblocking is an explicit action.
+
+    The validator is a manager/owner of the organization that holds the lot. It may be the
+    person who recorded the check (so that a one-person organization is not stuck).
+
+    Raises:
+        PermissionError: the role cannot validate (-> 403).
+        LookupError: check not found, or its lot is not held by the organization (-> 404).
+        LotStateError: lot archived or in a state that does not allow it, or check already
+            decided (-> 409).
+    """
+    if role not in VALIDATE_QUALITY_ROLES:
+        raise PermissionError("Votre rôle ne permet pas de valider un contrôle qualité.")
+
+    # On verrouille le LOT du contrôle (et seulement s'il est détenu par l'organisation) :
+    # deux validations simultanées, ou une validation qui croise un transfert, sont impossibles.
+    lot = db.scalar(
+        select(Lot)
+        .join(QualityCheck, QualityCheck.lot_id == Lot.id)
+        .where(QualityCheck.id == check_id, Lot.holder_id == organization.id)
+        .with_for_update()
+    )
+    if lot is None:
+        raise LookupError("Contrôle qualité introuvable.")
+
+    ensure_lot_not_archived(lot)
+    if lot.status not in CHECKABLE_STATUSES:
+        raise LotStateError(
+            "Ce contrôle ne peut pas être validé dans l'état actuel du lot "
+            "(par exemple pendant un transfert)."
+        )
+
+    check = db.get(QualityCheck, check_id)
+    event = db.get(TraceabilityEvent, check.event_id)
+    if (
+        event is None
+        or event.event_type != EventType.QUALITY_CHECK
+        or event.status != EventStatus.PENDING
+    ):
+        raise LotStateError("Ce contrôle n'est pas en attente de validation.")
+
+    try:
+        event.status = EventStatus.VALIDATED
+        event.validated_by_id = user.id
+        event.validated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        if check.result == QualityResult.FAILED and lot.status == LotStatus.AVAILABLE:
+            lot.status = LotStatus.BLOCKED  # updated_at est mis à jour automatiquement
         db.commit()
     except Exception:
         db.rollback()

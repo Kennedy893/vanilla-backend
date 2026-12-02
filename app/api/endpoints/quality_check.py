@@ -8,7 +8,11 @@ from app.models import EventStatus, QualityResult
 from app.schemas.quality_check import QualityCheckCreate, QualityCheckListResponse, QualityCheckRead
 from app.services.dependencies import OrgContext, get_org_context
 from app.services.exceptions import LotStateError
-from app.services.quality_check_service import create_quality_check as create_quality_check_service, get_quality_checks
+from app.services.quality_check_service import (
+    create_quality_check as create_quality_check_service,
+    get_quality_checks,
+    validate_quality_check as validate_quality_check_service,
+)
 
 router = APIRouter(prefix="/quality-checks", tags=["Quality checks"])
 
@@ -61,3 +65,25 @@ def create_quality_check(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+@router.post("/{check_id}/validate", response_model=QualityCheckRead)
+def validate_quality_check(
+    check_id: int,
+    db: Session = Depends(get_db),
+    ctx: OrgContext = Depends(get_org_context),
+):
+    """Validate a pending quality check."""
+    try:
+        return validate_quality_check_service(
+            db=db,
+            check_id=check_id,
+            user=ctx.user,
+            organization=ctx.organization,
+            role=ctx.role,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LotStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
